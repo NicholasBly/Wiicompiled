@@ -62,6 +62,7 @@ struct RuntimeUserConfig {
     // Unlocks the Advanced debug options in the settings overlay; hand-edited only.
     std::optional<bool> debugOptions;
     std::optional<bool> lateTickStart;
+    std::optional<uint32_t> reflexMode;
     std::optional<uint32_t> disabledPostProcessingPaths;
     std::optional<float> audioVolume;
     std::optional<float> audioMusicVolume;
@@ -499,6 +500,7 @@ inline RuntimeUserConfig ParseConfigDocument(const toml::value& document) {
     config.debugOverlay = FindConfigValue<bool>(document, "video", "debug_overlay");
     config.debugOptions = FindConfigValue<bool>(document, "video", "debug_options");
     config.lateTickStart = FindConfigValue<bool>(document, "video", "late_tick_start");
+    config.reflexMode = FindConfigUint(document, "video", "reflex_mode");
     config.textureReplacements = FindConfigValue<bool>(document, "video", "texture_replacements");
     config.textureDumps = FindConfigValue<bool>(document, "video", "texture_dumps");
     if (auto value = FindConfigUint(document, "video", "disabled_post_processing_paths");
@@ -742,6 +744,15 @@ inline bool SetDebugOverlay(bool value) {
 inline bool SetLateTickStart(bool value) {
     Mutable().lateTickStart = value;
     return WriteSetting("video", "late_tick_start", value ? "true" : "false");
+}
+
+// NVIDIA Reflex: 0 off, 1 on, 2 on + boost.
+inline bool SetReflexMode(uint32_t value) {
+    if (value > 2) {
+        return false;
+    }
+    Mutable().reflexMode = value;
+    return WriteSetting("video", "reflex_mode", std::to_string(value));
 }
 
 inline bool SetDisabledPostProcessingPaths(uint32_t value) {
@@ -1089,6 +1100,11 @@ inline bool DebugOptions(bool fallback = false) {
 // Start each game tick shortly before the retrace it waits for, so the controller is read later.
 inline bool LateTickStart(bool fallback = false) {
     return Get().lateTickStart.value_or(fallback);
+}
+
+inline uint32_t ReflexMode(uint32_t fallback = 0) {
+    const uint32_t value = Get().reflexMode.value_or(fallback);
+    return value <= 2 ? value : 0;
 }
 
 inline bool TextureReplacements(bool fallback = false) {
