@@ -10,7 +10,9 @@
 #include "runtime_log.h"
 #include "perf_stats.h"
 #include "late_tick_start.h"
+#include "frame_pacing_setting.h"
 
+#include <aurora/gfx.h>
 #include <dolphin/vi.h>
 
 #include <algorithm>
@@ -629,16 +631,27 @@ void VI_HLE_PresentFrame(bool presentedXfb, bool paceToRetrace) {
         timing.retracesElapsed = retracesElapsed;
         timing.slackMs = std::chrono::duration<float, std::milli>(paceDeadline - sequenceStart).count();
         aurora_report_producer_paced(!timing.missedRetrace);
-        // Stamp the sealed frame's presentation schedule so Aurora paces interpolated slots against
-        // this same VI timeline. Anchor to the NEXT retrace boundary, not the period just produced,
-        // since slots anchored to the current period would already be expired by seal time. Encoding
-        // overruns are corrected by sliding the whole slot group forward onto a later boundary of this
-        // same grid, so this stays the single cadence authority. Anchors must also be strictly
-        // monotonic: two frames sealed before lastRetrace advances would collide on one boundary and
-        // burst-present, so a colliding anchor steps onto the next grid point instead of repeating it.
-        uint64_t anchorNanos = baseNanos + intervalNanos;
-        if (s_lastPresentAnchorNanos != 0 && anchorNanos <= s_lastPresentAnchorNanos) {
-            anchorNanos = s_lastPresentAnchorNanos + intervalNanos;
+        // Stamp the sealed frame's presentation schedule so Aurora paces this frame's presents against
+        // this same VI timeline.
+        uint32_t pacingMode = AURORA_FRAME_PACING_OFF;
+        aurora_get_frame_pacing(&pacingMode, nullptr);
+        uint64_t anchorNanos = 0;
+        if (pacingMode != AURORA_FRAME_PACING_OFF) {
+            // With inserted presents, they may start now, at the seal. Waiting for the next retrace
+            // boundary instead would hold every new frame back most of an interval. NextPresentAnchor
+            // keeps the phase from jittering when one frame seals late.
+            const uint64_t sealNanos = static_cast<uint64_t>(
+                std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now().time_since_epoch()).count());
+            anchorNanos = FramePacingSetting::NextPresentAnchor(sealNanos, s_lastPresentAnchorNanos, intervalNanos);
+        } else {
+            // Without them, anchor to the NEXT retrace boundary: Aurora presents the native frame at a
+            // steady offset after the retrace that started it. Anchors must be strictly monotonic: two
+            // frames sealed before lastRetrace advances would collide on one boundary, so a colliding
+            // anchor steps onto the next grid point instead of repeating it.
+            anchorNanos = baseNanos + intervalNanos;
+            if (s_lastPresentAnchorNanos != 0 && anchorNanos <= s_lastPresentAnchorNanos) {
+                anchorNanos = s_lastPresentAnchorNanos + intervalNanos;
+            }
         }
         s_lastPresentAnchorNanos = anchorNanos;
         aurora_set_present_schedule(anchorNanos, intervalNanos);
