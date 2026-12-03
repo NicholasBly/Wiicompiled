@@ -15,7 +15,16 @@ enum class Mode : uint32_t {
     Boost = 2,
 };
 
+struct LatencyReport {
+    double inputToGpuEndMs = 0.0;
+    double simToGpuEndMs = 0.0;
+    double gpuActiveMs = 0.0;
+    uint32_t frames = 0;
+};
+
 nvapi_reflex::NV_SET_SLEEP_MODE_PARAMS SleepParamsFor(Mode mode);
+// Averages the driver's per-frame reports (microsecond timestamps) over frames the GPU finished.
+LatencyReport SummarizeLatency(const nvapi_reflex::NV_LATENCY_RESULT_PARAMS& result);
 
 // nullptr when Reflex can run. Valid after Aurora has created its GPU device.
 const char* UnsupportedReason();
@@ -30,5 +39,8 @@ void OnInputSample(uint64_t frame);
 void OnSimulationEnd(uint64_t frame);
 // Aurora AuroraFrameTimingType for the native frame (render submit and present pairs).
 void OnFrameTiming(uint64_t frame, uint32_t auroraType);
+void OnFlash(uint64_t frame);
+
+bool LatestLatency(LatencyReport& report);
 
 } // namespace Reflex

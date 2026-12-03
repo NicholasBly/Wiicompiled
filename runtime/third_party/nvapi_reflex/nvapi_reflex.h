@@ -53,6 +53,34 @@ struct NV_SET_SLEEP_MODE_PARAMS {
 };
 constexpr NvU32 kSetSleepModeVersion = MakeVersion(sizeof(NV_SET_SLEEP_MODE_PARAMS), 1);
 
+struct NV_LATENCY_RESULT_PARAMS {
+    NvU32 version;
+    struct FrameReport {
+        NvU64 frameID;
+        NvU64 inputSampleTime;
+        NvU64 simStartTime;
+        NvU64 simEndTime;
+        NvU64 renderSubmitStartTime;
+        NvU64 renderSubmitEndTime;
+        NvU64 presentStartTime;
+        NvU64 presentEndTime;
+        NvU64 driverStartTime;
+        NvU64 driverEndTime;
+        NvU64 osRenderQueueStartTime;
+        NvU64 osRenderQueueEndTime;
+        NvU64 gpuRenderStartTime;
+        NvU64 gpuRenderEndTime;
+        NvU32 gpuActiveRenderTimeUs;
+        NvU32 gpuFrameTimeUs;
+        NvU64 cameraConstructedTime;
+        NvU32 crossAdapterCopyTimeUs;
+        NvU32 aiFrameTimeUs;
+        NvU8 rsvd[104];
+    } frameReport[64];
+    NvU8 rsvd[32];
+};
+constexpr NvU32 kLatencyResultVersion = MakeVersion(sizeof(NV_LATENCY_RESULT_PARAMS), 1);
+
 enum NV_LATENCY_MARKER_TYPE {
     SIMULATION_START = 0,
     SIMULATION_END = 1,
@@ -79,6 +107,7 @@ constexpr NvU32 kIdInitialize = 0x0150e828;
 constexpr NvU32 kIdD3DGetSleepStatus = 0xaef96ca1;
 constexpr NvU32 kIdD3DSetSleepMode = 0xac1ca9e0;
 constexpr NvU32 kIdD3DSleep = 0x852cd1d2;
+constexpr NvU32 kIdD3DGetLatency = 0x1a587f9c;
 constexpr NvU32 kIdD3DSetLatencyMarker = 0xd9984c05;
 
 } // namespace nvapi_reflex

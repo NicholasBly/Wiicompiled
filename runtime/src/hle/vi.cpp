@@ -10,6 +10,7 @@
 #include "runtime_log.h"
 #include "perf_stats.h"
 #include "late_tick_start.h"
+#include "latency_stats.h"
 #include "frame_pacing_setting.h"
 #include "nvidia_reflex.h"
 
@@ -529,6 +530,9 @@ std::atomic<uint32_t> s_drawThread{0};
 std::mutex s_lateTickMutex;
 LateTickStart::WorkMeter s_lateTickWork;
 double s_lateTickMissPenaltyMs = 0.0;
+// Latency overlay readout of the last hold.
+std::atomic<double> s_lateTickHeldMs{0.0};
+std::atomic<double> s_lateTickLeadMs{0.0};
 
 uint64_t SteadyNanos() {
     return static_cast<uint64_t>(
@@ -549,6 +553,8 @@ void HoldForLateTickStart(uint32_t retracesElapsed) {
         s_lateTickMissPenaltyMs = LateTickStart::NextMissPenalty(s_lateTickMissPenaltyMs, retracesElapsed >= 2);
         haveWork = s_lateTickWork.P99(workP99Ms);
     }
+    s_lateTickHeldMs.store(0.0, std::memory_order_relaxed);
+    s_lateTickLeadMs.store(0.0, std::memory_order_relaxed);
     if (!haveWork) {
         return;
     }
@@ -565,9 +571,13 @@ void HoldForLateTickStart(uint32_t retracesElapsed) {
     if (lead == 0) {
         return;
     }
+    s_lateTickLeadMs.store(static_cast<double>(lead) / 1e6, std::memory_order_relaxed);
     const auto holdUntil = nextRetrace - std::chrono::nanoseconds(lead);
-    if (holdUntil > Clock::now()) {
+    const auto now = Clock::now();
+    if (holdUntil > now) {
         HoldUntil(holdUntil);
+        s_lateTickHeldMs.store(std::chrono::duration<double, std::milli>(holdUntil - now).count(),
+                               std::memory_order_relaxed);
     }
 }
 
@@ -577,6 +587,13 @@ void HoldForLateTickStart(uint32_t retracesElapsed) {
 // producer to the VI retrace boundary, and pre-warms the next frame. Paced from GXCopyDisp; unpaced for
 // the retrace-context black/boot present path in AdvanceRetrace.
 void VI_HLE_SetLateTickStart(bool enabled) { s_lateTickStart.store(enabled, std::memory_order_relaxed); }
+
+uint32_t VI_HLE_CurrentGuestThread() { return CurrentGuestThread(); }
+
+void VI_HLE_LateTickStartInfo(double& heldMs, double& leadMs) {
+    heldMs = s_lateTickHeldMs.load(std::memory_order_relaxed);
+    leadMs = s_lateTickLeadMs.load(std::memory_order_relaxed);
+}
 
 void VI_HLE_NoteDrawThread() { s_drawThread.store(CurrentGuestThread(), std::memory_order_relaxed); }
 
@@ -604,6 +621,7 @@ void VI_HLE_PresentFrame(bool presentedXfb, bool paceToRetrace) {
     const uint64_t sealedTag = s_frameTag.load(std::memory_order_relaxed);
     Reflex::OnSimulationEnd(sealedTag);
     aurora_set_frame_tag(sealedTag);
+    LatencyStats::Global().OnSeal(sealedTag, LatencyStats::NowNanos());
     Clock::time_point paceDeadline{};
     bool paceThisFrame = false;
     PerfStats::FrameTiming timing;
@@ -705,6 +723,7 @@ void VI_HLE_PresentFrame(bool presentedXfb, bool paceToRetrace) {
     // controller read) a little later.
     s_frameTag.store(sealedTag + 1, std::memory_order_release);
     Reflex::OnTickStart(sealedTag + 1);
+    LatencyStats::Global().OnTickStart(sealedTag + 1, LatencyStats::NowNanos());
     g_auroraFrameActive.store(false, std::memory_order_release);
     g_auroraFrameHadWork.store(false, std::memory_order_release);
     if (presentedXfb) {
@@ -1012,6 +1031,12 @@ PPC_NATIVE_OVERRIDE_VOID(801BAC48, VIGetCurrentLine_HLE_801bac48, (CpuContext* c
 extern "C" void VIWaitForRetrace_HLE_801b99ec(CpuContext* ctx)
 {
     CpuContext* cpu = ctx ? ctx : &GetPersistentCpuContext();
+    // The latency overlay's breakdown: how long the frame being produced sits in retrace waits.
+    struct WaitTimer {
+        uint64_t tag = VI_HLE_CurrentFrameTag();
+        uint64_t start = LatencyStats::NowNanos();
+        ~WaitTimer() { LatencyStats::Global().AddRetraceWait(tag, LatencyStats::NowNanos() - start); }
+    } waitTimer;
     
     if (Fiber::GuestFiberManager::IsInitialized()) {
         const int32_t irqState = OS__DisableInterrupts_801a65ac();

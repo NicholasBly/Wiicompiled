@@ -29,6 +29,29 @@ void SleepParamsFollowTheMode() {
     Check(on.minimumIntervalUs == 0, "Reflex never caps the frame rate here; VI pacing does");
 }
 
+void LatencyReportAveragesRenderedFrames() {
+    nvapi_reflex::NV_LATENCY_RESULT_PARAMS result{};
+    auto& a = result.frameReport[10];
+    a.frameID = 100;
+    a.inputSampleTime = 1'000;
+    a.simStartTime = 1'000;
+    a.gpuRenderEndTime = 9'000;
+    a.gpuActiveRenderTimeUs = 2'000;
+    auto& b = result.frameReport[11];
+    b.frameID = 101;
+    b.simStartTime = 20'000;
+    b.gpuRenderEndTime = 30'000;
+    b.gpuActiveRenderTimeUs = 4'000;
+    auto& pending = result.frameReport[12];
+    pending.frameID = 102;
+    pending.simStartTime = 40'000;
+    const auto report = Reflex::SummarizeLatency(result);
+    Check(report.frames == 2, "unrendered and empty reports are skipped");
+    Check(Near(report.simToGpuEndMs, 9.0), "sim start -> GPU done averages 8 and 10 ms");
+    Check(Near(report.inputToGpuEndMs, 8.0), "only frames with an input sample count for input latency");
+    Check(Near(report.gpuActiveMs, 3.0), "GPU busy time averages 2 and 4 ms");
+}
+
 void ReflexIsUnavailableOffWindows() {
 #if !defined(_WIN32)
     Check(Reflex::UnsupportedReason() != nullptr, "Reflex reports why it cannot run");
@@ -41,6 +64,7 @@ void ReflexIsUnavailableOffWindows() {
 
 int main() {
     SleepParamsFollowTheMode();
+    LatencyReportAveragesRenderedFrames();
     ReflexIsUnavailableOffWindows();
     if (g_failures != 0) {
         std::printf("nvidia_reflex_tests: %d failure(s)\n", g_failures);

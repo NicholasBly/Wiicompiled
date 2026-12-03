@@ -1,6 +1,8 @@
 #include "nvidia_reflex.h"
 
 #include <atomic>
+#include <chrono>
+#include <memory>
 #include <mutex>
 
 #if defined(_WIN32)
@@ -25,6 +27,34 @@ NV_SET_SLEEP_MODE_PARAMS SleepParamsFor(Mode mode) {
     return params;
 }
 
+LatencyReport SummarizeLatency(const NV_LATENCY_RESULT_PARAMS& result) {
+    LatencyReport report;
+    double simSum = 0.0;
+    double inputSum = 0.0;
+    double gpuSum = 0.0;
+    uint32_t inputFrames = 0;
+    for (const auto& frame : result.frameReport) {
+        if (frame.frameID == 0 || frame.simStartTime == 0 || frame.gpuRenderEndTime <= frame.simStartTime) {
+            continue;
+        }
+        ++report.frames;
+        simSum += static_cast<double>(frame.gpuRenderEndTime - frame.simStartTime) / 1000.0;
+        gpuSum += static_cast<double>(frame.gpuActiveRenderTimeUs) / 1000.0;
+        if (frame.inputSampleTime != 0 && frame.gpuRenderEndTime > frame.inputSampleTime) {
+            inputSum += static_cast<double>(frame.gpuRenderEndTime - frame.inputSampleTime) / 1000.0;
+            ++inputFrames;
+        }
+    }
+    if (report.frames != 0) {
+        report.simToGpuEndMs = simSum / report.frames;
+        report.gpuActiveMs = gpuSum / report.frames;
+    }
+    if (inputFrames != 0) {
+        report.inputToGpuEndMs = inputSum / inputFrames;
+    }
+    return report;
+}
+
 namespace {
 
 std::atomic<uint32_t> g_mode{static_cast<uint32_t>(Mode::Off)};
@@ -36,10 +66,12 @@ struct Api {
     using SetSleepModeFn = NvAPI_Status(__cdecl*)(IUnknown*, NV_SET_SLEEP_MODE_PARAMS*);
     using SleepFn = NvAPI_Status(__cdecl*)(IUnknown*);
     using SetLatencyMarkerFn = NvAPI_Status(__cdecl*)(IUnknown*, NV_LATENCY_MARKER_PARAMS*);
+    using GetLatencyFn = NvAPI_Status(__cdecl*)(IUnknown*, NV_LATENCY_RESULT_PARAMS*);
 
     SetSleepModeFn setSleepMode = nullptr;
     SleepFn sleep = nullptr;
     SetLatencyMarkerFn setLatencyMarker = nullptr;
+    GetLatencyFn getLatency = nullptr;
     // Dawn's device. Held for the process lifetime.
     IUnknown* device = nullptr;
 };
@@ -130,7 +162,9 @@ bool EnsureInitialized() {
     api.setSleepMode = reinterpret_cast<Api::SetSleepModeFn>(query(kIdD3DSetSleepMode));
     api.sleep = reinterpret_cast<Api::SleepFn>(query(kIdD3DSleep));
     api.setLatencyMarker = reinterpret_cast<Api::SetLatencyMarkerFn>(query(kIdD3DSetLatencyMarker));
-    if (api.setSleepMode == nullptr || api.sleep == nullptr || api.setLatencyMarker == nullptr) {
+    api.getLatency = reinterpret_cast<Api::GetLatencyFn>(query(kIdD3DGetLatency));
+    if (api.setSleepMode == nullptr || api.sleep == nullptr || api.setLatencyMarker == nullptr ||
+        api.getLatency == nullptr) {
         g_reason = "This NVIDIA driver has no Reflex support.";
         return false;
     }
@@ -239,6 +273,39 @@ void OnFrameTiming(uint64_t frame, uint32_t auroraType) {
 #else
     (void)frame;
     (void)auroraType;
+#endif
+}
+
+void OnFlash(uint64_t frame) {
+#if defined(_WIN32)
+    Mark(frame, TRIGGER_FLASH);
+#else
+    (void)frame;
+#endif
+}
+
+bool LatestLatency(LatencyReport& report) {
+#if defined(_WIN32)
+    if (!Active()) {
+        return false;
+    }
+    // The driver keeps 64 frames; asking twice a second is plenty for an overlay.
+    static LatencyReport cached;
+    static std::chrono::steady_clock::time_point lastQuery{};
+    const auto now = std::chrono::steady_clock::now();
+    if (now - lastQuery >= std::chrono::milliseconds(500)) {
+        lastQuery = now;
+        auto params = std::make_unique<NV_LATENCY_RESULT_PARAMS>();
+        params->version = kLatencyResultVersion;
+        if (g_api.getLatency(g_api.device, params.get()) == NVAPI_OK) {
+            cached = SummarizeLatency(*params);
+        }
+    }
+    report = cached;
+    return report.frames != 0;
+#else
+    (void)report;
+    return false;
 #endif
 }
 

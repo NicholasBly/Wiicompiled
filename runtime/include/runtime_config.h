@@ -62,6 +62,7 @@ struct RuntimeUserConfig {
     // Unlocks the Advanced debug options in the settings overlay; hand-edited only.
     std::optional<bool> debugOptions;
     std::optional<bool> lateTickStart;
+    std::optional<bool> latencyOverlay;
     std::optional<uint32_t> reflexMode;
     std::optional<uint32_t> disabledPostProcessingPaths;
     std::optional<float> audioVolume;
@@ -500,6 +501,7 @@ inline RuntimeUserConfig ParseConfigDocument(const toml::value& document) {
     config.debugOverlay = FindConfigValue<bool>(document, "video", "debug_overlay");
     config.debugOptions = FindConfigValue<bool>(document, "video", "debug_options");
     config.lateTickStart = FindConfigValue<bool>(document, "video", "late_tick_start");
+    config.latencyOverlay = FindConfigValue<bool>(document, "video", "latency_overlay");
     config.reflexMode = FindConfigUint(document, "video", "reflex_mode");
     config.textureReplacements = FindConfigValue<bool>(document, "video", "texture_replacements");
     config.textureDumps = FindConfigValue<bool>(document, "video", "texture_dumps");
@@ -739,6 +741,11 @@ inline bool SetShowFps(bool value) {
 inline bool SetDebugOverlay(bool value) {
     Mutable().debugOverlay = value;
     return WriteSetting("video", "debug_overlay", value ? "true" : "false");
+}
+
+inline bool SetLatencyOverlay(bool value) {
+    Mutable().latencyOverlay = value;
+    return WriteSetting("video", "latency_overlay", value ? "true" : "false");
 }
 
 inline bool SetLateTickStart(bool value) {
@@ -1098,6 +1105,11 @@ inline bool DebugOptions(bool fallback = false) {
 }
 
 // Start each game tick shortly before the retrace it waits for, so the controller is read later.
+// Frame-time and latency readout, for comparing pacing and Reflex settings.
+inline bool LatencyOverlay(bool fallback = false) {
+    return Get().latencyOverlay.value_or(fallback);
+}
+
 inline bool LateTickStart(bool fallback = false) {
     return Get().lateTickStart.value_or(fallback);
 }

@@ -22,6 +22,10 @@ void VI_HLE_SetLateTickStart(bool enabled);
 // GXDrawDone reports the drawing thread; OSSleepThread reports every guest wait.
 void VI_HLE_NoteDrawThread();
 void VI_HLE_NoteGuestWait();
+// OSThread address of the guest thread running now (0 before the scheduler starts).
+uint32_t VI_HLE_CurrentGuestThread();
+// Latency overlay: the last tick's late-start hold and the lead it kept before the retrace, in ms.
+void VI_HLE_LateTickStartInfo(double& heldMs, double& leadMs);
 // Tag of the frame the game is producing now; advances when VI_HLE_PresentFrame seals one.
 uint64_t VI_HLE_CurrentFrameTag();
 bool VI_HLE_IsAdvancingRetrace();

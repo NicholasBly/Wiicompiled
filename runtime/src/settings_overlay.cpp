@@ -11,6 +11,7 @@
 #include "music_attenuation.h"
 #include "perf_stats.h"
 #include "nvidia_reflex.h"
+#include "latency_stats.h"
 #include "runtime_config.h"
 #include "runtime_log.h"
 #include "wiimote_host.h"
@@ -32,6 +33,8 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <filesystem>
+#include <fstream>
 #include <limits>
 #include <iostream>
 #include <string>
@@ -114,6 +117,15 @@ bool g_showFps = RuntimeConfigFile::ShowFps(true);
 const bool g_debugOptions = RuntimeConfigFile::DebugOptions(false);
 bool g_debugOverlay = g_debugOptions && RuntimeConfigFile::DebugOverlay(false);
 bool g_lateTickStart = RuntimeConfigFile::LateTickStart(false);
+bool g_latencyOverlay = RuntimeConfigFile::LatencyOverlay(false);
+// Not saved: a white square in the corner is only wanted while measuring.
+bool g_latencyFlashTest = false;
+std::ofstream g_latencyCsv;
+std::filesystem::path g_latencyCsvPath;
+uint64_t g_latencyCsvOrigin = 0;
+uint64_t g_latencyCsvRows = 0;
+void StartLatencyCsv();
+void StopLatencyCsv();
 int g_reflexMode = static_cast<int>(RuntimeConfigFile::ReflexMode(0));
 bool g_forceAspect = RuntimeConfigFile::ForceAspectEnabled();
 bool g_widescreen = RuntimeConfigFile::WidescreenEnabled(true);
@@ -1332,6 +1344,24 @@ void DrawGraphicsSettings() {
                         "input lag by about 10 ms. A frame that does not finish in time is shown one frame "
                         "late, so turn this off if you see stutter.");
     ImGui::PopTextWrapPos();
+    if (ImGui::Checkbox("Latency overlay", &g_latencyOverlay)) {
+        RuntimeConfigFile::SetLatencyOverlay(g_latencyOverlay);
+    }
+    if (g_latencyOverlay) {
+        ImGui::SameLine();
+        if (ImGui::Button(g_latencyCsv.is_open() ? "Stop CSV" : "Record CSV")) {
+            if (g_latencyCsv.is_open()) {
+                StopLatencyCsv();
+            } else {
+                StartLatencyCsv();
+            }
+        }
+        ImGui::SameLine();
+        ImGui::Checkbox("Flash test (hold A)", &g_latencyFlashTest);
+        if (!g_latencyCsvPath.empty()) {
+            ImGui::TextDisabled("CSV: %s", g_latencyCsvPath.string().c_str());
+        }
+    }
     {
         const char* reflexUnavailable = Reflex::UnsupportedReason();
         constexpr std::array<const char*, 3> kReflexModes{"Off", "On", "On + Boost"};
@@ -1721,10 +1751,172 @@ void DrawRendererSection(double refreshRate, bool vsync) {
 // Render-worker timing from Aurora. Reflex sees one render-submit and one present pair per game
 // frame: the real frame's, not the inserted ones.
 void OnAuroraFrameTiming(const AuroraFrameTimingEvent* event, void*) {
+    // Present ends are the moments the frame left for the display.
+    if (event->type == AURORA_FRAME_PRESENT_END) {
+        LatencyStats::Global().OnPresent(event->frameTag, event->timeNanos, event->slot < 0, event->first);
+    }
     if (event->slot < 0) {
         Reflex::OnFrameTiming(event->frameTag, static_cast<uint32_t>(event->type));
     }
 }
+
+const char* ReflexModeName(Reflex::Mode mode) {
+    switch (mode) {
+    case Reflex::Mode::On: return "On";
+    case Reflex::Mode::Boost: return "On + Boost";
+    default: return "Off";
+    }
+}
+
+const char* PacingModeName(uint32_t mode) {
+    switch (mode) {
+    case AURORA_FRAME_PACING_SMOOTH: return "Smooth";
+    case AURORA_FRAME_PACING_RESPONSIVE: return "Responsive";
+    default: return "Off";
+    }
+}
+
+void StopLatencyCsv() {
+    if (!g_latencyCsv.is_open()) {
+        return;
+    }
+    g_latencyCsv.close();
+    LatencyStats::Global().SetCollectRows(false);
+    RT_LOG(RT_TAG_RUNTIME) << "Latency CSV saved: " << g_latencyCsvPath.string() << std::endl;
+}
+
+void StartLatencyCsv() {
+    StopLatencyCsv();
+    std::error_code ec;
+    const std::filesystem::path directory = RuntimeConfigFile::ApplicationDataDirectory() / "LatencyLogs";
+    std::filesystem::create_directories(directory, ec);
+    uint32_t mode = 0;
+    uint32_t cap = 0;
+    aurora_get_frame_pacing(&mode, &cap);
+    const auto seconds = std::chrono::duration_cast<std::chrono::seconds>(
+                             std::chrono::system_clock::now().time_since_epoch())
+                             .count();
+    // The name carries the settings so files from different runs compare at a glance.
+    const char* reflex = Reflex::CurrentMode() == Reflex::Mode::Boost ? "_reflexboost"
+                         : Reflex::CurrentMode() == Reflex::Mode::On  ? "_reflexon"
+                                                                      : "_reflexoff";
+    g_latencyCsvPath = directory / ("latency_" + std::to_string(seconds) + "_" + PacingModeName(mode) + "_cap" +
+                                    std::to_string(cap) + (g_vsync ? "_vsync" : "_novsync") + reflex + ".csv");
+    g_latencyCsv.open(g_latencyCsvPath, std::ios::out | std::ios::trunc);
+    if (!g_latencyCsv.is_open()) {
+        RT_LOG(RT_TAG_RUNTIME) << "Could not create latency CSV: " << g_latencyCsvPath.string() << std::endl;
+        return;
+    }
+    g_latencyCsv << LatencyStats::CsvHeader() << '\n';
+    g_latencyCsvOrigin = LatencyStats::NowNanos();
+    g_latencyCsvRows = 0;
+    LatencyStats::Global().SetCollectRows(true);
+}
+
+// File writes stay on this thread; the render worker only queues rows.
+void FlushLatencyCsv() {
+    if (!g_latencyCsv.is_open()) {
+        return;
+    }
+    const auto rows = LatencyStats::Global().TakeCompletedRows();
+    for (const auto& row : rows) {
+        g_latencyCsv << LatencyStats::CsvRow(row, g_latencyCsvOrigin) << '\n';
+    }
+    if (!rows.empty()) {
+        // Flushed as it goes: the process can end without running static destructors.
+        g_latencyCsv.flush();
+        g_latencyCsvRows += rows.size();
+    }
+}
+
+void DrawLatencyStat(const char* label, const LatencyStats::Stat& stat) {
+    if (stat.count == 0) {
+        ImGui::Text("%-24s --", label);
+        return;
+    }
+    ImGui::Text("%-24s avg %5.1f   p99 %5.1f   max %5.1f ms", label, stat.avgMs, stat.p99Ms, stat.maxMs);
+}
+
+void DrawLatencyOverlay() {
+    FlushLatencyCsv();
+    if (g_latencyFlashTest && LatencyStats::Global().FlashHeld(VI_HLE_CurrentFrameTag())) {
+        // Drawn into the frame built from the controller read that saw A held, so a camera or a
+        // photodiode on this corner times read -> photon.
+        constexpr float kFlashSize = 160.0f;
+        ImGui::GetForegroundDrawList()->AddRectFilled(ImVec2(0.0f, 0.0f), ImVec2(kFlashSize, kFlashSize),
+                                                      IM_COL32_WHITE);
+    }
+    if (!g_latencyOverlay) {
+        return;
+    }
+
+    const LatencyStats::Summary summary = LatencyStats::Global().Summarize();
+    uint32_t mode = 0;
+    uint32_t cap = 0;
+    aurora_get_frame_pacing(&mode, &cap);
+    const double aimFps = aurora_get_effective_present_fps();
+    const double refreshRate = aurora_get_display_refresh_rate();
+
+    constexpr float kMargin = 10.0f;
+    const float top = g_topBarVisible ? ImGui::GetFrameHeight() + kMargin : kMargin;
+    ImGui::SetNextWindowPos(ImVec2(kMargin, top), ImGuiCond_Always);
+    ImGui::SetNextWindowBgAlpha(0.7f);
+    constexpr ImGuiWindowFlags kFlags = ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoDecoration |
+                                         ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoInputs |
+                                         ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoNav |
+                                         ImGuiWindowFlags_NoSavedSettings;
+    if (ImGui::Begin("Latency Overlay", nullptr, kFlags)) {
+        char capText[16];
+        std::snprintf(capText, sizeof(capText), cap == 0 ? "display" : "%u", cap);
+        ImGui::Text("Pacing %s  |  cap %s  |  aiming %.0f fps  |  VSync %s  |  Reflex %s  |  %.0f Hz display",
+                    PacingModeName(mode), capText, aimFps, g_vsync ? "on" : "off",
+                    ReflexModeName(Reflex::CurrentMode()), refreshRate);
+        ImGui::Text("Shown: %.1f fps", summary.presentFps);
+        ImGui::Separator();
+        DrawLatencyStat("Read -> first frame", summary.inputToFirst);
+        DrawLatencyStat("Read -> full frame", summary.inputToNative);
+        DrawLatencyStat("Game tick (CPU)", summary.tickCpu);
+        DrawLatencyStat("  read -> drawn", summary.inputToDrawDone);
+        DrawLatencyStat("  drawn -> handed over", summary.drawDoneToSeal);
+        DrawLatencyStat("  waiting for retrace", summary.retraceWait);
+        DrawLatencyStat("  draw thread asleep", summary.drawThreadSleep);
+        DrawLatencyStat("  work before the wait", summary.workBeforeWait);
+        if (g_lateTickStart) {
+            double heldMs = 0.0;
+            double leadMs = 0.0;
+            VI_HLE_LateTickStartInfo(heldMs, leadMs);
+            ImGui::Text("Late tick start: held %.1f ms, starting %.1f ms before the retrace", heldMs, leadMs);
+        }
+        {
+            const uint32_t padThread = LatencyStats::Global().PadThread();
+            const uint32_t drawThread = LatencyStats::Global().DrawThread();
+            ImGui::Text("Controller read on: %s (pad 0x%08X, draw 0x%08X)",
+                        padThread == 0 || drawThread == 0 ? "--"
+                        : padThread == drawThread         ? "the drawing thread"
+                                                          : "another thread",
+                        padThread, drawThread);
+        }
+        DrawLatencyStat("Frame time", summary.presentInterval);
+        if (Reflex::LatencyReport reflex; Reflex::LatestLatency(reflex)) {
+            ImGui::Text("Reflex (driver):  read -> GPU done %.1f ms  |  tick -> GPU done %.1f ms  |  GPU busy %.1f ms",
+                        reflex.inputToGpuEndMs, reflex.simToGpuEndMs, reflex.gpuActiveMs);
+        }
+        if (!summary.recentIntervalsMs.empty()) {
+            const float expected = summary.presentInterval.avgMs > 0.0 ? static_cast<float>(summary.presentInterval.avgMs) : 16.7f;
+            ImGui::PlotLines("##frametimes", summary.recentIntervalsMs.data(),
+                             static_cast<int>(summary.recentIntervalsMs.size()), 0, "frame time (ms)", 0.0f,
+                             expected * 2.5f, ImVec2(420.0f, 60.0f));
+        }
+        ImGui::TextDisabled("Starts at the game's controller read. The wait for that read adds 0-16.7 ms\n"
+                            "(8.3 avg) on top, plus controller, USB and monitor time.");
+        if (g_latencyCsv.is_open()) {
+            ImGui::TextColored(ImVec4(1.0f, 0.4f, 0.4f, 1.0f), "Recording CSV: %llu frames",
+                               static_cast<unsigned long long>(g_latencyCsvRows));
+        }
+    }
+    ImGui::End();
+}
+
 
 void DrawFpsOverlay() {
     AuroraPresentTiming presentTiming{};
@@ -2175,6 +2367,7 @@ void Draw() noexcept {
         DrawShaderCompilationStatus();
     }
     DrawFpsOverlay();
+    DrawLatencyOverlay();
     DrawTopBar();
     DrawExitPrompt();
     DrawRestartPrompt();

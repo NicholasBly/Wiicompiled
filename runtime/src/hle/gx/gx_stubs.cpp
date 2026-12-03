@@ -2,6 +2,7 @@
 #include "gx_vtx_shadow.h"
 #include "runtime_log.h"
 #include "hle_stubs.h"
+#include "latency_stats.h"
 
 extern "C" void __GXSetSUTexRegs();
 
@@ -53,6 +54,9 @@ PPC_NATIVE_OVERRIDE_VOID(8016ed94, GX__FinishInterruptHandler_8016ed94, (), ());
 
 extern "C" void GX__DrawDone_8016eab0() {
     VI_HLE_NoteDrawThread();
+    // The latency overlay's breakdown: the game has submitted this frame's drawing.
+    LatencyStats::Global().OnDrawDone(VI_HLE_CurrentFrameTag(), LatencyStats::NowNanos());
+    LatencyStats::Global().NoteDrawThread(VI_HLE_CurrentGuestThread());
     GX_SYNC_INLINE(PerfStats::WaitSite::GXDrawDone);
     try { Memory::Write8(kGxDrawDoneFlagAddr, 0); } catch (...) {}
     GXDrawDone(); GX__FinishInterruptHandler_8016ed94();
