@@ -63,6 +63,7 @@ struct RuntimeUserConfig {
     std::optional<bool> debugOptions;
     std::optional<bool> lateTickStart;
     std::optional<bool> latencyOverlay;
+    std::optional<bool> predictTextureMotion;
     std::optional<uint32_t> reflexMode;
     std::optional<uint32_t> disabledPostProcessingPaths;
     std::optional<float> audioVolume;
@@ -502,6 +503,7 @@ inline RuntimeUserConfig ParseConfigDocument(const toml::value& document) {
     config.debugOptions = FindConfigValue<bool>(document, "video", "debug_options");
     config.lateTickStart = FindConfigValue<bool>(document, "video", "late_tick_start");
     config.latencyOverlay = FindConfigValue<bool>(document, "video", "latency_overlay");
+    config.predictTextureMotion = FindConfigValue<bool>(document, "video", "predict_texture_motion");
     config.reflexMode = FindConfigUint(document, "video", "reflex_mode");
     config.textureReplacements = FindConfigValue<bool>(document, "video", "texture_replacements");
     config.textureDumps = FindConfigValue<bool>(document, "video", "texture_dumps");
@@ -741,6 +743,11 @@ inline bool SetShowFps(bool value) {
 inline bool SetDebugOverlay(bool value) {
     Mutable().debugOverlay = value;
     return WriteSetting("video", "debug_overlay", value ? "true" : "false");
+}
+
+inline bool SetPredictTextureMotion(bool value) {
+    Mutable().predictTextureMotion = value;
+    return WriteSetting("video", "predict_texture_motion", value ? "true" : "false");
 }
 
 inline bool SetLatencyOverlay(bool value) {
@@ -1105,6 +1112,11 @@ inline bool DebugOptions(bool fallback = false) {
 }
 
 // Start each game tick shortly before the retrace it waits for, so the controller is read later.
+// Inserted frames also move scrolling/camera-driven textures (Smooth and Responsive).
+inline bool PredictTextureMotion(bool fallback = true) {
+    return Get().predictTextureMotion.value_or(fallback);
+}
+
 // Frame-time and latency readout, for comparing pacing and Reflex settings.
 inline bool LatencyOverlay(bool fallback = false) {
     return Get().latencyOverlay.value_or(fallback);

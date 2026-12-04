@@ -98,6 +98,7 @@ int32_t g_muteHotkey = RuntimeConfigFile::MuteHotkey(SDL_SCANCODE_BACKSLASH);
 bool g_audioMixWorker = RuntimeConfigFile::AudioMixWorkerEnabled(true);
 bool g_attenuateMusicWhenMediaPlays = RuntimeConfigFile::AttenuateMusicWhenMediaPlays(false);
 FramePacingSetting::Setting g_framePacing = RuntimeConfigFile::FramePacing();
+bool g_predictTextureMotion = RuntimeConfigFile::PredictTextureMotion(true);
 int g_displayMode = [] {
     const std::string mode = RuntimeConfigFile::DisplayMode("windowed");
     if (mode == "borderless") {
@@ -1259,6 +1260,10 @@ void DrawGraphicsSettings() {
         }
         ImGui::EndCombo();
     }
+    if (ImGui::Checkbox("Predict texture motion", &g_predictTextureMotion)) {
+        aurora_set_texture_motion_prediction(g_predictTextureMotion);
+        RuntimeConfigFile::SetPredictTextureMotion(g_predictTextureMotion);
+    }
     ImGui::EndDisabled();
     if (framePacingChanged) {
         GX_SYNC_INLINE();
@@ -1715,6 +1720,9 @@ void DrawInterpolationSection(uint32_t targetFps) {
                        diagnostics.frozenMoved, diagnostics.frozenTurned,
                        diagnostics.frozen - std::min(diagnostics.frozen, diagnostics.frozenMoved + diagnostics.frozenTurned),
                        diagnostics.rotationCompensated);
+    ImGui::TextColored(diagnostics.textureMotionKept > 0 ? kWarnColor : ImGui::GetStyleColorVec4(ImGuiCol_Text),
+                       "moving textures %u (kept still %u)%s", diagnostics.textureMotionDraws,
+                       diagnostics.textureMotionKept, g_predictTextureMotion ? "" : "   prediction off");
     const ImVec4 lowColor = rates.lowMatchPercent > 10.0f ? kWarnColor : ImGui::GetStyleColorVec4(ImGuiCol_Text);
     ImGui::TextColored(lowColor, "low-match frames %.0f%%   replay-unsafe frames %.0f%%", rates.lowMatchPercent,
                        rates.replayUnsafePercent);
@@ -2274,6 +2282,7 @@ void InitializeRuntimeSettings() noexcept {
 #endif
     LimitResolutionForFrameRate();
     ApplyFramePacing();
+    aurora_set_texture_motion_prediction(g_predictTextureMotion);
     aurora_set_display_mode(static_cast<AuroraDisplayMode>(g_displayMode));
     g_displayMode = static_cast<int>(aurora_get_display_mode());
     aurora_set_disable_copy_filter(g_disableCopyFilter);
