@@ -36,6 +36,8 @@
 #endif
 
 struct RuntimeUserConfig {
+    // Some settings are read during static initialization, before dialogs are available.
+    std::string loadError;
     std::optional<bool> widescreen;
     std::optional<bool> forceAspect;
     bool legacyForceAspect = false;
@@ -65,6 +67,7 @@ struct RuntimeUserConfig {
     std::optional<bool> latencyOverlay;
     std::optional<bool> predictTextureMotion;
     std::optional<uint32_t> reflexMode;
+    std::optional<bool> vblankPacedPresents;
     std::optional<uint32_t> disabledPostProcessingPaths;
     std::optional<float> audioVolume;
     std::optional<float> audioMusicVolume;
@@ -505,6 +508,7 @@ inline RuntimeUserConfig ParseConfigDocument(const toml::value& document) {
     config.latencyOverlay = FindConfigValue<bool>(document, "video", "latency_overlay");
     config.predictTextureMotion = FindConfigValue<bool>(document, "video", "predict_texture_motion");
     config.reflexMode = FindConfigUint(document, "video", "reflex_mode");
+    config.vblankPacedPresents = FindConfigValue<bool>(document, "video", "vblank_paced_presents");
     config.textureReplacements = FindConfigValue<bool>(document, "video", "texture_replacements");
     config.textureDumps = FindConfigValue<bool>(document, "video", "texture_dumps");
     if (auto value = FindConfigUint(document, "video", "disabled_post_processing_paths");
@@ -563,12 +567,50 @@ inline RuntimeUserConfig ParseConfigDocument(const toml::value& document) {
 }
 
 inline RuntimeUserConfig ParseConfig(std::istream& input, std::string sourceName = "Config.toml") {
+    auto invalid = [&](std::string reason, std::optional<toml::source_location> location = {}) {
+        RuntimeUserConfig config;
+        std::ostringstream details;
+        details << "Edit " << sourceName;
+        if (location) {
+            details << " at line " << location->first_line_number() << ", column " << location->first_column_number();
+        }
+        details << ".\n\n" << reason
+                << "\n\nFor Windows paths, use forward slashes (\"D:/Games/DATA\") or double each "
+                   "backslash (\"D:\\\\Games\\\\DATA\").";
+        config.loadError = details.str();
+        return config;
+    };
     try {
-        return ParseConfigDocument(toml::parse(input, std::move(sourceName)));
+        const auto document = toml::parse(input, sourceName);
+        if (document.contains("paths")) {
+            const auto& paths = document.at("paths");
+            if (!paths.is_table()) {
+                return invalid("Expected a [paths] table.", paths.location());
+            }
+            for (const auto* key : {"dvd_root", "nand_root", "retro_rewind_root"}) {
+                if (!paths.contains(key)) continue;
+                const auto& value = paths.at(key);
+                if (!value.is_string()) {
+                    return invalid(std::string(key) + " must be a quoted path.", value.location());
+                }
+#if defined(_WIN32)
+                const auto& path = value.as_string();
+                if (std::any_of(path.begin(), path.end(), [](unsigned char c) { return c < 0x20; })) {
+                    return invalid(std::string(key) + " contains a control character.", value.location());
+                }
+#endif
+            }
+        }
+        return ParseConfigDocument(document);
+    } catch (const toml::syntax_error& error) {
+        if (!error.errors().empty()) {
+            const auto& first = error.errors().front();
+            if (first.locations().empty()) return invalid(first.title());
+            return invalid(first.title(), first.locations().front().first);
+        }
+        return invalid("Invalid TOML syntax.");
     } catch (const std::exception& exception) {
-        std::cerr << "[runtime-config] Invalid TOML; using built-in defaults: "
-                  << exception.what() << std::endl;
-        return {};
+        return invalid(exception.what());
     }
 }
 
@@ -720,6 +762,14 @@ inline bool SetDisplayMode(std::string value) {
     return WriteSetting("video", "display_mode", FormatString(value));
 }
 
+inline bool SetGraphicsApi(std::string value) {
+    if (!IsSupportedGraphicsApi(value)) {
+        return false;
+    }
+    Mutable().graphicsApi = value;
+    return WriteSetting("video", "graphics_api", FormatString(value));
+}
+
 inline bool SetSkipUnreadyPipelines(bool value) {
     Mutable().skipUnreadyPipelines = value;
     return WriteSetting("video", "skip_unready_pipelines", value ? "true" : "false");
@@ -767,6 +817,11 @@ inline bool SetReflexMode(uint32_t value) {
     }
     Mutable().reflexMode = value;
     return WriteSetting("video", "reflex_mode", std::to_string(value));
+}
+
+inline bool SetVblankPacedPresents(bool value) {
+    Mutable().vblankPacedPresents = value;
+    return WriteSetting("video", "vblank_paced_presents", value ? "true" : "false");
 }
 
 inline bool SetDisabledPostProcessingPaths(uint32_t value) {
@@ -1129,6 +1184,11 @@ inline bool LateTickStart(bool fallback = false) {
 inline uint32_t ReflexMode(uint32_t fallback = 0) {
     const uint32_t value = Get().reflexMode.value_or(fallback);
     return value <= 2 ? value : 0;
+}
+
+// With vsync and frame interpolation, present against the display's vblanks (see aurora_set_vblank_paced_presents).
+inline bool VblankPacedPresents(bool fallback = false) {
+    return Get().vblankPacedPresents.value_or(fallback);
 }
 
 inline bool TextureReplacements(bool fallback = false) {

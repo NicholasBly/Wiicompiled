@@ -17,14 +17,23 @@ namespace GxWorker {
 namespace detail {
 inline constexpr size_t kAlign = 16;
 
-extern std::atomic<bool> g_active;
+// Both threads poll these flags. Keep the whole line free of per-command writes.
+struct alignas(64) WorkerFlags {
+    std::atomic<bool> active{false};
+    std::atomic<bool> stop{false};
+    std::atomic<bool> abandon{false};
+    std::atomic<bool> exited{false};
+};
+inline constinit WorkerFlags g_flags;
+inline constexpr auto& g_active = g_flags.active;
 extern constinit thread_local bool t_onWorker;
 extern constinit thread_local int t_inlineDepth;
-extern bool g_fifoPending;
+// Recording thread only.
+extern void (*g_beforeNextRecord)();
 
 void* Reserve(size_t payloadSize, void (*run)(void*));
 void Commit();
-void FlushFifo();
+void RunBeforeNextRecord();
 } // namespace detail
 
 // Starts the worker unless [video] gx_worker disables it. Call once Aurora is up.
@@ -44,9 +53,6 @@ template <typename F>
 void Submit(F&& fn) {
     using Fn = std::decay_t<F>;
     static_assert(alignof(Fn) <= detail::kAlign, "over-aligned GX command");
-    if (detail::g_fifoPending) {
-        detail::FlushFifo();
-    }
     void* storage = detail::Reserve(sizeof(Fn), [](void* p) {
         struct Destroy {
             Fn* f;
@@ -75,6 +81,18 @@ void FifoBurst(const uint8_t* data, uint32_t sizeBytes);
 
 // Called about every millisecond while the game thread waits in Sync.
 void SetWaitCallback(void (*callback)());
+
+// Runs callback once on the recording thread before the next command or FIFO run is recorded. It is
+// cleared before it runs, so it may record work itself. Inline scopes do not trigger it.
+void SetBeforeNextRecord(void (*callback)());
+inline bool BeforeNextRecordPending() noexcept { return detail::g_beforeNextRecord != nullptr; }
+
+// Hands everything recorded so far to the worker without waiting for it.
+void Kick();
+// True when the worker has executed everything recorded; never waits. Recording thread only.
+bool CaughtUp();
+// Grows whenever anything is recorded. Recording thread only.
+uint64_t RecordPosition();
 
 // Blocks until every recorded command has executed; MKW_PERF_STATS attributes the wait to site.
 void Sync(PerfStats::WaitSite site = PerfStats::WaitSite::Other);

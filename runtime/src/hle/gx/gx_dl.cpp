@@ -9,11 +9,16 @@
 #include <new>
 #include <optional>
 
+static_assert(GxVtxShadow::kMaxWorkerCachedListBytes == GxDisplayListScanCache::kMaxSourceBytes,
+              "the vertex-table copy compares the lists this cache skips by write generation only");
+
 namespace aurora::gx::fifo {
 bool in_display_list();
 bool submit_raw_draw(GXPrimitive prim, GXVtxFmt fmt, const uint8_t* vertices, uint16_t vtxCount,
                      uint32_t vertexBytes);
 }
+extern "C" bool AuroraDisplayListNeedsPromptPublish(const void* data, uint32_t size);
+extern "C" void AuroraHintDisplayListPromptPublish(const void* data, uint32_t size, bool promptPublish);
 
 namespace {
 
@@ -486,6 +491,8 @@ struct DlScanCacheRecord {
     // Answer of DisplayListMayContainDraw for these bytes
     bool mayContainDraw = false;
     bool streamIsSource = false;
+    // Whether Aurora must publish stream at once (AuroraDisplayListNeedsPromptPublish)
+    bool promptPublish = false;
     DlScanCacheEntry result{};
     std::vector<DlCpWrite> cpWrites{};
     std::vector<uint8_t> stream{};
@@ -497,23 +504,8 @@ static uint64_t HashScanLayoutState() {
     if (!g_hleGxState.vtxLayoutHashDirty) {
         return g_hleGxState.vtxLayoutHash;
     }
-    uint64_t hash = 1469598103934665603ull;
-    auto mix = [&hash](uint32_t value) {
-        hash ^= static_cast<uint64_t>(value);
-        hash *= 1099511628211ull;
-    };
-    for (int attr = 0; attr < 26; ++attr) {
-        mix(static_cast<uint32_t>(g_hleGxState.vtxDesc[attr]));
-    }
-    for (int fmt = 0; fmt < 8; ++fmt) {
-        for (int attr = 0; attr < 26; ++attr) {
-            const auto& f = g_hleGxState.vtxAttrFmt[fmt][attr];
-            mix(static_cast<uint32_t>(f.cnt));
-            mix(static_cast<uint32_t>(f.type));
-            mix(static_cast<uint32_t>(f.frac));
-        }
-    }
-    g_hleGxState.vtxLayoutHash = hash;
+    g_hleGxState.vtxLayoutHash =
+        GxDisplayListScanCache::HashVtxLayout(g_hleGxState.vtxDesc, g_hleGxState.vtxAttrFmt);
     g_hleGxState.vtxLayoutHashDirty = false;
     return g_hleGxState.vtxLayoutHash;
 }
@@ -527,7 +519,7 @@ static void StoreDlScanCache(uint32_t listAddr, uint32_t nbytes, uint64_t layout
                              uint64_t contentDigest, uint64_t writeGeneration,
                              bool mayContainDraw, const DlScanCacheEntry& entry,
                              std::vector<DlCpWrite>&& cpWrites, const uint8_t* stream,
-                             uint32_t streamBytes, bool streamIsSource) try {
+                             uint32_t streamBytes, bool streamIsSource, bool promptPublish) try {
     auto& s_cache = DlScanCache();
     const uint64_t key = GxDisplayListScanCache::MakeIdentityKey(listAddr, nbytes, layoutHash);
     DlScanCacheRecord record{};
@@ -541,6 +533,7 @@ static void StoreDlScanCache(uint32_t listAddr, uint32_t nbytes, uint64_t layout
     record.writeGeneration = writeGeneration;
     record.cpWrites = std::move(cpWrites);
     record.streamIsSource = streamIsSource;
+    record.promptPublish = promptPublish;
     if (streamBytes != 0) {
         record.stream.assign(stream, stream + streamBytes);
     }
@@ -1221,12 +1214,13 @@ extern "C" void GxNotifyDisplayListMemoryWrite(uint32_t addr, uint32_t size) {
     GxGuestWrite::NotifyWrite(addr, size);
 }
 
-extern "C" void GX__CallDisplayList_80172f64(uint32_t listAddr, uint32_t nbytes) {
+// trackShadow is false when the FIFO parser makes the call, since the shadow already tracked the
+// CALL_DL command in the FIFO bytes.
+static void CallDisplayList(uint32_t listAddr, uint32_t nbytes, bool trackShadow) {
     if (nbytes == 0 || listAddr == 0) return;
     const auto trackListCall = [&] {
-        if (GxVtxShadow::OnGameThread() && GxVtxShadow::g_tracker.Valid()) {
-            GxVtxShadow::g_tracker.CallDisplayList(
-                static_cast<const uint8_t*>(GuestToHostPtr(listAddr, nbytes)), nbytes);
+        if (trackShadow && GxVtxShadow::OnGameThread() && GxVtxShadow::g_tracker.Valid()) {
+            GxVtxShadow::g_tracker.CallGuestDisplayList(listAddr, nbytes);
         }
     };
     // List bytes and the arrays it indexes are GPU-side reads, so they are read when the worker runs.
@@ -1246,9 +1240,14 @@ extern "C" void GX__CallDisplayList_80172f64(uint32_t listAddr, uint32_t nbytes)
         }
 
         // Frame waits can dispatch guest code before the worker-side snapshot is taken; track the list
-        // after them, like the deferred path.
+        // after them, like the deferred path. A FIFO call was already walked from the FIFO bytes, so
+        // the shadow is dropped instead if that wait could have run guest code after the walk.
+        const bool frameWasActive = g_auroraFrameActive.load(std::memory_order_acquire);
         EnsureAuroraFrameActive();
         trackListCall();
+        if (!trackShadow && !frameWasActive && GxVtxShadow::OnGameThread()) {
+            GxVtxShadow::g_tracker.Invalidate();
+        }
         GxDisplayListScanCache::DisplayListBytes bytes{guestList, nbytes};
         const bool allowScanCache = bytes.CanCache();
         const uint64_t scanLayoutHash = allowScanCache ? HashScanLayoutState() : 0;
@@ -1291,7 +1290,16 @@ extern "C" void GX__CallDisplayList_80172f64(uint32_t listAddr, uint32_t nbytes)
         bool flattenOk = false;
         const uint8_t* auroraStream = nullptr;
         uint32_t auroraStreamBytes = 0;
+        // Aurora's prompt-publish answer for the stream it is handed, once the cache knows it.
+        std::optional<bool> promptPublish;
+        const auto callAuroraList = [&promptPublish](const uint8_t* data, uint32_t size) {
+            if (promptPublish) {
+                AuroraHintDisplayListPromptPublish(data, size, *promptPublish);
+            }
+            GXCallDisplayList(data, size);
+        };
         if (cached != nullptr) {
+            promptPublish = cached->promptPublish;
             const auto& entry = cached->result;
             scanOk = entry.scanOk;
             maxIdx = entry.maxIdx;
@@ -1365,11 +1373,14 @@ extern "C" void GX__CallDisplayList_80172f64(uint32_t listAddr, uint32_t nbytes)
                 entry.needsFlatten = needsFlatten;
                 entry.flattenOk = flattenOk;
                 const bool storeFlattened = needsFlatten && flattenOk && !flattenVerbatim;
+                const uint8_t* stream = storeFlattened ? flattened.data() : list;
+                const uint32_t streamBytes = storeFlattened ? static_cast<uint32_t>(flattened.size()) : nbytes;
+                // The stream stored is the one handed to Aurora below, so its answer serves both.
+                promptPublish = AuroraDisplayListNeedsPromptPublish(stream, streamBytes);
 
                 StoreDlScanCache(listAddr, nbytes, scanLayoutHash, bytes.Digest(),
-                                 writeGeneration, mayContainDraw, entry, std::move(cpWrites),
-                                 storeFlattened ? flattened.data() : list,
-                                 storeFlattened ? static_cast<uint32_t>(flattened.size()) : nbytes, !storeFlattened);
+                                 writeGeneration, mayContainDraw, entry, std::move(cpWrites), stream,
+                                 streamBytes, !storeFlattened, *promptPublish);
             }
         }
 
@@ -1386,7 +1397,7 @@ extern "C" void GX__CallDisplayList_80172f64(uint32_t listAddr, uint32_t nbytes)
             }
             if (flattenApplyOk) {
                 GXMarkFrameWork();
-                GXCallDisplayList(auroraStream, auroraStreamBytes);
+                callAuroraList(auroraStream, auroraStreamBytes);
                 // No flip back to GX_DIRECT here
                 SyncAppliedVtxStateFromHleReal();
                 return;
@@ -1405,7 +1416,7 @@ extern "C" void GX__CallDisplayList_80172f64(uint32_t listAddr, uint32_t nbytes)
             }
             if (applyOk) {
                 GXMarkFrameWork();
-                GXCallDisplayList(cached ? cached->stream.data() : bytes.Data(), nbytes);
+                callAuroraList(cached ? cached->stream.data() : bytes.Data(), nbytes);
 
                 SyncAppliedVtxStateFromHleReal();
                 return;
@@ -1427,6 +1438,12 @@ extern "C" void GX__CallDisplayList_80172f64(uint32_t listAddr, uint32_t nbytes)
         InvalidateAppliedAuroraState();
     } catch (...) {}
 }
+
+extern "C" void GX__CallDisplayList_80172f64(uint32_t listAddr, uint32_t nbytes) {
+    CallDisplayList(listAddr, nbytes, true);
+}
+
+void GxCallDisplayListFromFifo(uint32_t listAddr, uint32_t nbytes) { CallDisplayList(listAddr, nbytes, false); }
 
 PPC_NATIVE_OVERRIDE_VOID(80172F64, GX__CallDisplayList_80172f64, (uint32_t listAddr, uint32_t nbytes), (listAddr, nbytes));
 
